@@ -2,11 +2,11 @@
 //
 // It posts left-button clicks, double-clicks, Cmd/Shift-modifier clicks, bounded drags, bounded scrolls, one
 // context-menu gesture (right-click or Control-click) and one left click inside a context menu that app currently shows
-// to ONE explicitly identified window of a target app (--bundle-id, optionally restricted by QA_POINTER_ALLOWED_BUNDLE_IDS).
+// to ONE explicitly identified window of a compile-time allowlisted app (baked in by install.sh --allow <bundle-id>).
 // It has no keyboard injection, no app activation, no shell execution, no screenshots, no accessibility-tree access,
 // no permission prompts and no TCC changes. Modifiers are only flags on the mouse events; no key event is ever posted.
 //
-// Build: swiftc -O -swift-version 5 qa-pointer.swift -o qa-pointer
+// Build: ./install.sh --allow com.example.app
 // Tests: compile with -D SELFTEST and run `qa-pointer selftest` (pure logic, fake events, no input).
 import AppKit
 import ApplicationServices
@@ -16,19 +16,16 @@ import Foundation
 let helperName = "qa-pointer"
 let helperVersion = "1.1"
 
-struct BundlePolicy {
-    var defaultBundleID: String?
-    var allowed: [String]  // empty means any valid bundle ID is permitted
+#if BAKED_ALLOWLIST
+let compiledAllowedBundleIDs: [String] = bakedAllowedBundleIDs
+#else
+let compiledAllowedBundleIDs: [String] = []
+#endif
 
-    static func fromEnvironment(_ env: [String: String] = ProcessInfo.processInfo.environment) -> BundlePolicy {
-        let allowed = (env["QA_POINTER_ALLOWED_BUNDLE_IDS"] ?? "")
-            .split(separator: ",")
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-        let explicitDefault = env["QA_POINTER_BUNDLE_ID"]?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let defaultID = (explicitDefault?.isEmpty == false ? explicitDefault : nil) ?? (allowed.count == 1 ? allowed[0] : nil)
-        return BundlePolicy(defaultBundleID: defaultID, allowed: allowed)
-    }
+struct BundlePolicy {
+    var allowed: [String]  // empty refuses everything (fail closed)
+
+    static let compiled = BundlePolicy(allowed: compiledAllowedBundleIDs)
 }
 
 // MARK: - Errors and exit codes
@@ -185,11 +182,14 @@ func parseInteger(_ flag: String, _ text: String, _ range: ClosedRange<Int>) thr
     return value
 }
 
-func parseOptions(_ args: [String], policy: BundlePolicy = .fromEnvironment()) throws -> Options {
+func parseOptions(_ args: [String], policy: BundlePolicy = .compiled) throws -> Options {
     guard let command = args.first else { throw usage("usage", "No command. Use: status | check | click | drag | scroll | context-click | menu-click | version | help.") }
+    guard !policy.allowed.isEmpty else {
+        throw usage("no_targets_configured", "No allowed bundle IDs were compiled into this binary. Rebuild with: ./install.sh --allow <bundle-id>.")
+    }
     var o = Options()
     o.command = command
-    o.bundleID = policy.defaultBundleID ?? ""
+    o.bundleID = policy.allowed.count == 1 ? policy.allowed[0] : ""
     guard let values = valueFlags[command], let bools = boolFlags[command] else {
         throw usage("unknown_command", "Unknown command '\(command.prefix(30))'. Use: status | check | click | drag | scroll | context-click | menu-click | version | help.")
     }
@@ -240,13 +240,9 @@ func parseOptions(_ args: [String], policy: BundlePolicy = .fromEnvironment()) t
         }
     }
     guard !o.bundleID.isEmpty else {
-        throw usage("missing_value", "--bundle-id is required (or set QA_POINTER_BUNDLE_ID / single-entry QA_POINTER_ALLOWED_BUNDLE_IDS).")
+        throw usage("missing_value", "--bundle-id is required (allowed: \(policy.allowed.joined(separator: ", "))).")
     }
-    let validBundleChars = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-")
-    guard o.bundleID.count <= 128, o.bundleID.unicodeScalars.allSatisfy({ validBundleChars.contains($0) }) else {
-        throw usage("bad_bundle_id", "--bundle-id must be a valid reverse-DNS identifier, got '\(o.bundleID.prefix(60))'.")
-    }
-    if !policy.allowed.isEmpty, !policy.allowed.contains(o.bundleID) {
+    guard policy.allowed.contains(o.bundleID) else {
         throw usage("target_not_allowed", "Only \(policy.allowed.joined(separator: ", ")) may be targeted, not '\(o.bundleID.prefix(60))'.")
     }
     return o
@@ -722,28 +718,28 @@ func jsonText(_ object: [String: Any]) -> String {
 }
 
 let helpText = """
-\(helperName) \(helperVersion): guarded mouse input for macOS GUI QA
-  status --bundle-id ID                    read-only report: permissions, target, windows (never prompts)
-  check  --bundle-id ID [--window N [--x X --y Y]]
+\(helperName) \(helperVersion): guarded mouse input for macOS GUI QA (allowed targets: \(compiledAllowedBundleIDs.isEmpty ? "none — rebuild with install.sh --allow <bundle-id>" : compiledAllowedBundleIDs.joined(separator: ", ")))
+  status [--bundle-id ID]                  read-only report: permissions, target, windows (never prompts)
+  check  [--bundle-id ID] [--window N [--x X --y Y]]
                                            like status, but fails unless the target is frontmost and input is possible
-  click  --bundle-id ID --window N --x X --y Y [--double] [--modifier none|cmd|shift|cmd+shift] [--dry-run]
-  drag   --bundle-id ID --window N --from-x X --from-y Y --to-x X --to-y Y [--steps 2..60] [--hold-ms 0..2000] [--modifier ...] [--dry-run]
+  click  [--bundle-id ID] --window N --x X --y Y [--double] [--modifier none|cmd|shift|cmd+shift] [--dry-run]
+  drag   [--bundle-id ID] --window N --from-x X --from-y Y --to-x X --to-y Y [--steps 2..60] [--hold-ms 0..2000] [--modifier ...] [--dry-run]
          (hovers --hold-ms, default \(Limits.defaultHoldMs), over the destination before releasing; the app's own drag preview, a
          new layer-\(Limits.dragPreviewLayer) window of the target next to the pointer, is tolerated only during this drag)
-  context-click --bundle-id ID --window N --x X --y Y [--method right|control] [--dry-run]
+  context-click [--bundle-id ID] --window N --x X --y Y [--method right|control] [--dry-run]
          open a context menu (right-click or Control-click)
-  menu-click --bundle-id ID --window N --menu-window M --x X --y Y [--dry-run]
+  menu-click [--bundle-id ID] --window N --menu-window M --x X --y Y [--dry-run]
          left-click inside the target's open context menu M; x/y are relative to the menu's top-left; M is from 'status' transient_windows
-  scroll --bundle-id ID --window N --x X --y Y [--dy -20..20] [--dx -20..20] [--dry-run]     (positive dy scrolls up)
-Set QA_POINTER_BUNDLE_ID for a default target and QA_POINTER_ALLOWED_BUNDLE_IDS (comma-separated) to restrict allowed targets.
+  scroll [--bundle-id ID] --window N --x X --y Y [--dy -20..20] [--dx -20..20] [--dry-run]     (positive dy scrolls up)
+Allowed bundle IDs are baked in at build time. When one target is compiled in, --bundle-id is optional.
 Coordinates are points relative to the top-left corner of window N (from 'status'). --dry-run validates and prints the
 intended actions, sends nothing and needs no input permission. Exit codes: 0 ok, 2 bad arguments, 3 blocked, 4 refused, 5 failed.
 """
 
-func run(_ args: [String], env: Environment, sink: EventSink, policy: BundlePolicy = .fromEnvironment(), out: (String) -> Void) -> Int32 {
+func run(_ args: [String], env: Environment, sink: EventSink, policy: BundlePolicy = .compiled, out: (String) -> Void) -> Int32 {
     do {
         if let first = args.first, ["help", "--help", "-h"].contains(first) { out(helpText); return 0 }
-        if args.first == "version" || args.first == "--version" { out(jsonText(["ok": true, "helper": helperName, "version": helperVersion])); return 0 }
+        if args.first == "version" || args.first == "--version" { out(jsonText(["ok": true, "helper": helperName, "version": helperVersion, "allowed_targets": policy.allowed])); return 0 }
         let options = try parseOptions(args, policy: policy)
         let ctx = Context(env: env, sink: sink, options: options)
         let result: [String: Any]
@@ -896,7 +892,7 @@ func win(_ id: UInt32, pid: Int32 = 100, owner: String = "Example", layer: Int =
 }
 
 func invoke(_ args: [String], _ env: FakeEnv, _ sink: RecordingSink = RecordingSink(),
-            policy: BundlePolicy = BundlePolicy(defaultBundleID: "com.example.app", allowed: ["com.example.app"])) -> (code: Int32, json: [String: Any], sink: RecordingSink) {
+            policy: BundlePolicy = BundlePolicy(allowed: ["com.example.app"])) -> (code: Int32, json: [String: Any], sink: RecordingSink) {
     var text = ""
     let code = run(args, env: env, sink: sink, policy: policy) { text += $0 }
     let obj = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any] ?? [:]
